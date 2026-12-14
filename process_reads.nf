@@ -7,20 +7,36 @@
  * RNAseq, or other high-throughput next-generation genomic/transcriptomic
  * sequencing.
  *
- * Run locally:  nextflow run test.nf -profile standard --target reads/ --genome_index /path/to/index
- * Run on SLURM: nextflow run test.nf -profile slurm    --target reads/ --genome_index /path/to/index
+ * Run locally:  nextflow run process_reads.nf -c process_reads.config -profile standard --target reads/ --genome_index /path/to/index
+ * Run on SLURM: nextflow run process_reads.nf -c process_reads.config -profile slurm    --target reads/ --genome_index /path/to/index
+ *
+ * RNA-seq (--assay rnaseq): STAR alignment (--genome_index = existing STAR genome
+ * directory), featureCounts gene counts always and salmon transcript counts, both
+ * with gene symbols; strandedness detected by salmon:
+ *   --genome_index /path/to/star_genome_dir --gtf genes.gtf
+ * salmon on the trimmed reads with an existing salmon index (with either aligner;
+ * without one, salmon quantifies STAR's transcriptome alignments):
+ *   ... --salmon_index /path/to/salmon_index
+ * HISAT2 instead of STAR; salmon only with --salmon_index (HISAT2's genome
+ * alignments can't be given to salmon), otherwise skipped and strandedness
+ * inferred from the alignments:
+ *   --use_hisat2 --genome_index /path/to/hisat2/genome --gtf genes.gtf [--salmon_index /path/to/salmon_index]
+ * Without --gtf, featureCounts counts the genes of the --assembly's Bioconductor
+ * annotation package (TxDb: mm9, mm10, hg19, hg38, rn6), with chromosome names
+ * matched to the alignments, and salmon on STAR's alignments reads the
+ * transcripts from the STAR index itself (an index generated with its
+ * annotation). Alignments, QC and bigwigs are made in every case.
  */
 
 include { MD5SUMCHECK; FASTQC as FASTQC_RAW; FASTQC as FASTQC_TRIMMED; MULTIQC } from './modules.nf'
 include { BOWTIE2 as ALIGN_MAIN; BOWTIE2 as ALIGN_ECOLI; BOWTIE2 as ALIGN_SPIKEIN } from './modules.nf'
-include { HISAT2 as ALIGN_RNA_MAIN } from './modules.nf'
+include { HISAT2 as ALIGN_RNA_HISAT2; STAR_ALIGN as ALIGN_RNA_STAR; TRANSCRIPT_FASTA; SALMON_QUANT } from './modules.nf'
+include { GENE_ANNOTATION; FEATURECOUNTS; INFER_STRANDEDNESS; TXIMPORT; RNA_BIGWIG; salmonIndex; salmonLibType; unitName; optionalParam; starIndexAnnotated } from './modules.nf'
 include { CUTADAPT; PREFILTER_QC; QFILTER_BAM; DEDUPLICATE_BAM } from './modules.nf'
 include { GET_SCALE_FACTOR as ECOLI_SCALE_FACTOR_TARGET; GET_SCALE_FACTOR as ECOLI_SCALE_FACTOR_CONTROL; GET_SCALE_FACTOR as SPIKEIN_SCALE_FACTOR_TARGET; GET_SCALE_FACTOR as SPIKEIN_SCALE_FACTOR_CONTROL } from './modules.nf'
 include { BIGWIG_COVERAGE as BIGWIGS_ECOLI_SCALE_FACTOR_TARGET; BIGWIG_COVERAGE as BIGWIGS_SPIKEIN_SCALE_FACTOR_TARGET; BIGWIG_COVERAGE as BIGWIGS_NO_SCALE_FACTOR_TARGET } from './modules.nf'
 include { BIGWIG_COVERAGE as BIGWIGS_ECOLI_SCALE_FACTOR_CONTROL; BIGWIG_COVERAGE as BIGWIGS_SPIKEIN_SCALE_FACTOR_CONTROL; BIGWIG_COVERAGE as BIGWIGS_NO_SCALE_FACTOR_CONTROL } from './modules.nf'
-include { BIGWIG_COVERAGE as BIGWIGS_TARGET_FORWARD; BIGWIG_COVERAGE as BIGWIGS_TARGET_REVERSE; BIGWIG_COVERAGE as BIGWIGS_CONTROL_FORWARD; BIGWIG_COVERAGE as BIGWIGS_CONTROL_REVERSE } from './modules.nf'
-include { BIGWIG_COVERAGE as BIGWIGS_TARGET_UNSTRANDED; BIGWIG_COVERAGE as BIGWIGS_CONTROL_UNSTRANDED } from './modules.nf'
-include { MERGE_BAMS; BIGWIG_COVERAGE as BIGWIGS_REPLICATES; BIGWIG_COVERAGE as BIGWIGS_REPLICATES_FORWARD; BIGWIG_COVERAGE as BIGWIGS_REPLICATES_REVERSE; BIGWIG_COVERAGE as BIGWIGS_REPLICATES_UNSTRANDED } from './modules.nf'
+include { MERGE_BAMS; BIGWIG_COVERAGE as BIGWIGS_REPLICATES } from './modules.nf'
 include { BIGWIG_BAMCOMPARE; BEDGRAPH_COVERAGE } from './modules.nf'
 include { MACS_PEAKS; MACS_PEAKS_WITH_CONTROL; SEACR_PEAKS; SEACR_PEAKS_WITH_CONTROL; GOPEAKS_PEAKS; GOPEAKS_PEAKS_WITH_CONTROL } from './modules.nf'
 include { NAME_SORT_BAM; GENRICH_PEAKS; GENRICH_PEAKS_WITH_CONTROL; FRIP } from './modules.nf'
@@ -39,6 +55,7 @@ def display_start() {
         - Alignment (.bam)
         - Coverage (.bw)
         - Peaks (.bed, .narrowPeak, .broadPeak)
+        - RNA-seq gene / transcript counts (.csv)
         ---------------------------------------------------
         AUTHOR:
         Eric Arezza
@@ -55,6 +72,12 @@ def display_start() {
         assay           : ${params.assay}
         assembly        : ${params.assembly}
         genome_index    : ${params.genome_index}
+        use_hisat2      : ${params.use_hisat2}
+        salmon_index    : ${params.salmon_index}
+        salmon_libtype  : ${params.salmon_libtype ?: 'A'}
+        salmon          : ${salmon_mode()}
+        genome_fasta    : ${params.genome_fasta}
+        gtf             : ${optionalParam(params.gtf) ?: (assembly_annotation() ? "none - genes from the ${params.assembly} TxDb package" : 'none (no featureCounts gene counts)')}
         outdir          : ${params.outdir ?: params.target}
     """.stripIndent(true)
 }
@@ -136,6 +159,52 @@ def reference_of(bam) {
     return 'genome'
 }
 
+// Whether the container has a gene annotation package (TxDb) for --assembly,
+// used by featureCounts and strandedness inference when no --gtf is given
+// (same list as annotation_packages() in GENE_ANNOTATION)
+def assembly_annotation() {
+    return (params.assembly as String) in ['mm9', 'mm10', 'hg19', 'hg38', 'rn6']
+}
+
+// How salmon runs for this run's settings (shown at the start)
+def salmon_mode() {
+    if (params.assay != 'rnaseq') { return 'not used (RNA-seq only)' }
+    if (salmonIndex()) { return 'mapping mode on the trimmed reads (--salmon_index)' }
+    if (params.use_hisat2) { return 'SKIPPED - HISAT2 without --salmon_index (no transcript-level counts)' }
+    if (optionalParam(params.gtf)) { return "alignment mode on STAR's transcriptome alignments (transcripts from --gtf)" }
+    if (starIndexAnnotated()) { return "alignment mode on STAR's transcriptome alignments (transcripts read from the STAR index)" }
+    return 'SKIPPED - STAR index without annotation, and no --gtf or --salmon_index (no transcript-level counts)'
+}
+
+// Library type salmon reports -> strandedness used by featureCounts and the
+// RNA-seq bigwigs (SF = read 1 from the forward strand, SR = reverse, U = unstranded)
+def libtype_strand(libtype) {
+    def t = libtype as String
+    return t.contains('SF') ? 'forward' : t.contains('SR') ? 'reverse' : 'unstranded'
+}
+
+// Check the RNA-seq inputs before anything runs (--assay rnaseq).
+def check_rnaseq_inputs(use_hisat2) {
+    // --gtf is optional (without it: genes from the --assembly package), but must exist if given
+    def gtf = optionalParam(params.gtf)
+    assert !gtf || file(gtf).exists() : "Cannot find --gtf ${gtf}"
+    salmonLibType()    // stops on an invalid --salmon_libtype
+    def index = salmonIndex()
+    if (index) {
+        def indexDir = file(index)
+        assert indexDir.isDirectory() && indexDir.resolve('versionInfo.json').exists() :
+            "--salmon_index ${index} is not a salmon index directory (no versionInfo.json); give the directory made by 'salmon index', or leave --salmon_index out to quantify STAR's alignments"
+    }
+    if (!use_hisat2) {
+        // STAR (default): --genome_index is used as it is, an existing STAR genome directory
+        def starDir = file(params.genome_index as String)
+        assert starDir.isDirectory() && starDir.resolve('SA').exists() && starDir.resolve('Genome').exists() :
+            "--assay rnaseq aligns with STAR: --genome_index must be an existing STAR genome directory (got ${params.genome_index}); for a HISAT2 index use --use_hisat2"
+        assert index || !gtf || starDir.resolve('transcriptInfo.tab').exists() :
+            "The STAR genome directory ${params.genome_index} has no annotation (transcriptInfo.tab missing), so STAR can't write the transcriptome alignments salmon needs without --salmon_index; use an index generated with --sjdbGTFfile, or give --salmon_index"
+    }
+}
+
 // Write <reads dir>/QC/<sample>_commands.txt (next to the other QC files): every
 // command the pipeline ran for that sample, in the order the tasks started.
 // Reads the run's trace file (one row per task, with its work directory) and
@@ -167,7 +236,8 @@ def write_command_logs() {
 
     sampleDirs.each { sampleDir ->
         def sampleName = sampleDir.name
-        def tasks = rows.findAll { Map r -> (r.tag as String).tokenize('|')[0]?.trim() == sampleName }
+        // the sample's own tasks, plus tasks shared by every sample (tag "shared | ...")
+        def tasks = rows.findAll { Map r -> (r.tag as String).tokenize('|')[0]?.trim() in [sampleName, 'shared'] }
         // Execution order: start time (sortable text), then task id; tasks that never started go last
         tasks = tasks.sort { Map r ->
             def start = (r.start as String) in ['', '-'] ? '9999' : (r.start as String)
@@ -207,8 +277,48 @@ workflow {
 
     display_start()
 
+    // RNA-seq: STAR by default, HISAT2 with --use_hisat2; featureCounts (genes)
+    // always. salmon (transcripts) maps the trimmed reads with --salmon_index
+    // (either aligner); without it, it quantifies STAR's transcriptome
+    // alignments, and is skipped with HISAT2 (genome alignments only).
+    def rnaseq      = params.assay == 'rnaseq'
+    def use_hisat2  = rnaseq && params.use_hisat2
+    def use_star    = rnaseq && !params.use_hisat2
+    def has_gtf     = optionalParam(params.gtf) != ''
+    // gene annotation for featureCounts: the GTF, else the --assembly package
+    def has_annotation = has_gtf || assembly_annotation()
+    // salmon on STAR's transcriptome alignments: transcripts from --gtf, or the STAR index's own
+    def salmon_bam  = use_star && !salmonIndex() && (has_gtf || starIndexAnnotated())
+    def run_salmon  = rnaseq && (salmon_bam || salmonIndex() != '')
+    if ((params.use_hisat2 || salmonIndex()) && !rnaseq) {
+        log.warn "--use_hisat2 / --salmon_index only apply to --assay rnaseq and are ignored for --assay ${params.assay}"
+    }
+    if (rnaseq && !has_gtf && has_annotation) {
+        log.warn "No --gtf: featureCounts counts the genes of the ${params.assembly} annotation package (UCSC TxDb exons, gene symbols from org.db; chromosome names matched to the alignments). Give --gtf to use your own annotation"
+    }
+    if (rnaseq && !has_annotation) {
+        log.warn "No --gtf, and no annotation package for --assembly ${params.assembly}: featureCounts SKIPPED - no gene-level counts. Alignments, QC and bigwigs are still made"
+    }
+    if (rnaseq && !run_salmon) {
+        def reason = use_hisat2 ?
+            "HISAT2 aligns to the genome, and salmon needs reads aligned to transcripts or its own index" :
+            "the STAR index was generated without an annotation and there is no --gtf, so there are no transcripts to quantify STAR's alignments against"
+        log.warn "salmon SKIPPED: ${reason}. No transcript-level counts will be made; give --salmon_index for salmon"
+        log.warn "Strandedness (featureCounts -s and strand bigwigs): " +
+            (salmonLibType() != 'A' ? "from --salmon_libtype ${salmonLibType()}" :
+             has_annotation ? "inferred from the alignments (QC/<sample>_strandedness.txt)" :
+             "UNKNOWN without salmon or a gene annotation - treated as unstranded, so only all-reads bigwigs are made; give --salmon_libtype (e.g. ISR) for forward / reverse strand bigwigs")
+    }
+
     assert params.target       : "params.target is required (directory of target fastq.gz reads)"
-    assert params.genome_index : "params.genome_index is required (bowtie2/hisat2 index basename)"
+    assert params.genome_index : "params.genome_index is required (bowtie2 index basename; for --assay rnaseq the STAR genome directory, or the HISAT2 index basename with --use_hisat2)"
+    if (params.genome_fasta) {
+        // any FASTA name: .fa, .fasta, .fna, optionally .gz
+        assert file(params.genome_fasta as String).exists() : "Cannot find --genome_fasta ${params.genome_fasta}"
+    }
+    if (rnaseq) {
+        check_rnaseq_inputs(use_hisat2)
+    }
 
     // Running locally (-profile standard) inside a SLURM job: every task
     // shares that job's memory, which the local executor cannot enforce per
@@ -219,6 +329,12 @@ workflow {
         def minMem = params.min_memory as MemoryUnit
         assert jobMem >= minMem :
             "This SLURM job has ${jobMem} of memory, but running the pipeline inside one job needs at least ${minMem} (the mm10 bowtie2 index alone needs ~4 GB). Request more, e.g. --mem-per-cpu=2G or --mem=64G, or lower --min_memory"
+        if (use_star && jobMem < MemoryUnit.of('40 GB')) {
+            log.warn "This SLURM job has ${jobMem} of memory; STAR holds the whole genome index in memory (~30 GB for human/mouse) and is requested 40 GB. Request --mem=64G or more if STAR is killed for memory"
+        }
+        if (rnaseq && salmonIndex() && jobMem < MemoryUnit.of('24 GB')) {
+            log.warn "This SLURM job has ${jobMem} of memory; salmon holds its index in memory (up to ~20 GB for a decoy-aware human/mouse index) and is requested 24 GB. Request more if salmon is killed for memory"
+        }
         log.info "Running inside SLURM job ${System.getenv('SLURM_JOB_ID')}: ${jobMem} memory available"
     }
 
@@ -230,6 +346,11 @@ workflow {
     if (params.merge && !merge_mode) {
         log.warn "--merge only applies to single-end reads (--reads_type single) and is ignored for paired-end data"
     }
+    // --merge: number of files per sample, so each per-sample merge starts as
+    // soon as its last file is ready
+    def fileCounts = !merge_mode ? [:] : [params.target, params.control]
+        .findAll { d -> d instanceof CharSequence && d }
+        .collectEntries { d -> [(file(d as String).name): files("${d}/*.fastq.gz").size()] }
 
     def targetName  = file(params.target).name
     def controlName = params.control ? file(params.control).name : null
@@ -250,11 +371,6 @@ workflow {
         .flatMap { sample, reads -> (reads instanceof List ? reads : [reads]).collect { r -> tuple(sample, r) } }
         .set { individual_reads }
     MD5SUMCHECK( individual_reads )
-
-    // Reference indexes: (files, basename) for each aligner call
-    def genome_ext  = (params.assay == 'rnaseq') ? 'ht2' : 'bt2'
-    genome_files    = index_files_ch( params.genome_index, genome_ext )
-    genome_name     = file(params.genome_index).name
 
     blacklist_regions = optional_file_ch( params.blacklist,      'NO_BLACKLIST_FILE' )
     multiqc_config     = optional_file_ch( params.multiqc_config, 'NO_MULTIQC_CONFIG_FILE' )
@@ -282,14 +398,21 @@ workflow {
     }
 
     // Align reads
-    if (params.assay == 'rnaseq') {
+    if (use_star) {
 
-        ALIGN_RNA_MAIN( reads, genome_files, genome_name )
-        initial_bams = ALIGN_RNA_MAIN.out.mapped_reads
+        // RNA-seq default: STAR, --genome_index is the existing STAR genome directory
+        star_genome = channel.value( file(params.genome_index as String, checkIfExists: true) )
+        ALIGN_RNA_STAR( reads, star_genome )
+        initial_bams = ALIGN_RNA_STAR.out.mapped_reads
+
+    } else if (use_hisat2) {
+
+        ALIGN_RNA_HISAT2( reads, index_files_ch( params.genome_index, 'ht2' ), file(params.genome_index).name )
+        initial_bams = ALIGN_RNA_HISAT2.out.mapped_reads
 
     } else {
 
-        ALIGN_MAIN( reads, genome_files, genome_name, channel.value('target') )
+        ALIGN_MAIN( reads, index_files_ch( params.genome_index, 'bt2' ), file(params.genome_index).name, channel.value('target') )
         initial_bams = ALIGN_MAIN.out.mapped_reads
 
         if (params.ecoli_index) {
@@ -321,10 +444,6 @@ workflow {
     // versions - into the sample's BAM, named as without --merge. Everything
     // below runs on the merged BAMs; the per-file BAMs also get their own bigwigs.
     if (merge_mode) {
-        // number of files per sample, so each merge starts as soon as its last file is ready
-        def fileCounts = [params.target, params.control]
-            .findAll { d -> d instanceof CharSequence && d }
-            .collectEntries { d -> [(file(d as String).name): files("${d}/*.fastq.gz").size()] }
         indexed_bams
             .map { sample, bam, bai ->
                 def ref = reference_of(bam)
@@ -351,26 +470,124 @@ workflow {
                 control: controlName && sample.name == controlName && !isDedup
             }.set { bams }
 
-        BIGWIGS_TARGET_FORWARD( bams.target, blacklist_regions, effective_genome_size, channel.value(tuple('None', 1)), channel.value('forward') )
-        BIGWIGS_TARGET_REVERSE( bams.target, blacklist_regions, effective_genome_size, channel.value(tuple('None', 1)), channel.value('reverse') )
-        // Both strands combined (all reads)
-        BIGWIGS_TARGET_UNSTRANDED( bams.target, blacklist_regions, effective_genome_size, channel.value(tuple('None', 1)), channel.value('unstranded') )
-        if (params.control) {
-            BIGWIGS_CONTROL_FORWARD( bams.control, blacklist_regions, effective_genome_size, channel.value(tuple('None', 1)), channel.value('forward') )
-            BIGWIGS_CONTROL_REVERSE( bams.control, blacklist_regions, effective_genome_size, channel.value(tuple('None', 1)), channel.value('reverse') )
-            BIGWIGS_CONTROL_UNSTRANDED( bams.control, blacklist_regions, effective_genome_size, channel.value(tuple('None', 1)), channel.value('unstranded') )
-        }
-        if (merge_mode) {
-            // per-file bigwigs (same strand set as the merged BAM)
-            replicate_bams
-                .filter { _sample, bam, _bai -> reference_of(bam) == 'genome' && !bam.name.contains('.NoDups.') }
-                .set { rep_bams }
-            BIGWIGS_REPLICATES_FORWARD( rep_bams, blacklist_regions, effective_genome_size, channel.value(tuple('None', 1)), channel.value('forward') )
-            BIGWIGS_REPLICATES_REVERSE( rep_bams, blacklist_regions, effective_genome_size, channel.value(tuple('None', 1)), channel.value('reverse') )
-            BIGWIGS_REPLICATES_UNSTRANDED( rep_bams, blacklist_regions, effective_genome_size, channel.value(tuple('None', 1)), channel.value('unstranded') )
+        // per-file BAMs with --merge (MAPQ-filtered, not de-duplicated)
+        replicate_bams
+            .filter { _sample, bam, _bai -> reference_of(bam) == 'genome' && !bam.name.contains('.NoDups.') }
+            .set { rep_bams }
+        def sample_bams = params.control ? bams.target.concat(bams.control) : bams.target
+        // GTF, or a placeholder: then the annotation comes from the --assembly package
+        gtf_file = has_gtf ? channel.value( file(optionalParam(params.gtf), checkIfExists: true) ) : channel.value( file('NO_GTF_FILE') )
+
+        // Gene annotation from the GTF (or, without one, the --assembly TxDb
+        // package) + the annotation packages' gene symbols: featureCounts' genes
+        // (by symbol) and tximport's transcript -> gene table
+        if (has_annotation || run_salmon) {
+            GENE_ANNOTATION( gtf_file )
         }
 
-        MULTIQC( params.control ? bams.target.concat(bams.control) : bams.target, multiqc_config )
+        if (run_salmon) {
+            // salmon (transcripts), one quantification per sample, plus one per file with --merge
+            if (salmon_bam) {
+                // STAR's transcriptome alignments, as (sample, name, BAM), against
+                // transcript sequences from the genome (read from the STAR index, or
+                // --genome_fasta) + the transcripts' exons (--gtf, or without it the
+                // STAR index's own), checked against the STAR index
+                salmon_inputs = ALIGN_RNA_STAR.out.transcriptome_bam
+                TRANSCRIPT_FASTA( gtf_file, optional_file_ch( params.genome_fasta, 'NO_GENOME_FASTA' ), star_genome )
+                salmon_ref    = TRANSCRIPT_FASTA.out.fasta
+            } else {
+                // --salmon_index: salmon maps the same (trimmed) reads itself, as (sample, name, reads)
+                salmon_inputs = reads.map { sample, r -> tuple(sample, unitName(sample, r), r) }
+                salmon_ref    = channel.value( file(salmonIndex(), checkIfExists: true) )
+            }
+            if (merge_mode) {
+                // --merge: each file is quantified on its own, and each sample
+                // from all of its files together
+                salmon_inputs
+                    .map { sample, _name, files_in -> tuple(groupKey(sample.name, fileCounts[sample.name] as int), sample, files_in) }
+                    .groupTuple()
+                    .map { _key, samples, groups ->
+                        // one flat list of the sample's files (a pair or a list counts as several)
+                        def sample_files = []
+                        groups.each { g ->
+                            def items = (g instanceof List) ? g : [g]
+                            sample_files.addAll(items)
+                        }
+                        tuple(samples[0], samples[0].simpleName, sample_files)
+                    }
+                    .set { salmon_inputs_merged }
+                salmon_inputs = salmon_inputs.mix( salmon_inputs_merged )
+            }
+            SALMON_QUANT( salmon_inputs, salmon_ref )
+            TXIMPORT( SALMON_QUANT.out.quant, GENE_ANNOTATION.out.tx2gene, GENE_ANNOTATION.out.lookup )
+            salmon_counts = TXIMPORT.out.counts
+
+            // Each sample's library type, from its sample-level salmon run (also the
+            // run on all files together with --merge): sets featureCounts -s and the
+            // strand bigwigs for that sample's BAMs, as (sample name, strandedness)
+            SALMON_QUANT.out.libtype
+                .filter { sample, name, _libtype -> name == sample.simpleName }
+                .map { sample, _name, libtype ->
+                    def strand = libtype_strand(libtype)
+                    log.info "salmon: ${sample.name} library type ${libtype} -> ${strand} (featureCounts and bigwigs)"
+                    tuple(sample.name, strand)
+                }
+                .set { sample_strand }
+        } else if (salmonLibType() != 'A') {
+            // salmon skipped, library type given: --salmon_libtype for every sample
+            salmon_counts = channel.empty()
+            def given_strand = libtype_strand(salmonLibType())
+            sample_bams
+                .map { sample, _bam, _bai ->
+                    log.info "${sample.name}: library type ${salmonLibType()} (--salmon_libtype) -> ${given_strand} (featureCounts and bigwigs)"
+                    tuple(sample.name, given_strand)
+                }
+                .set { sample_strand }
+        } else if (has_annotation) {
+            // salmon skipped: strandedness inferred from each sample's alignments
+            salmon_counts = channel.empty()
+            INFER_STRANDEDNESS( sample_bams, GENE_ANNOTATION.out.saf )
+            INFER_STRANDEDNESS.out.strand
+                .map { sample, strand ->
+                    log.info "${sample.name}: strandedness inferred from the alignments -> ${strand} (featureCounts and bigwigs)"
+                    tuple(sample.name, strand)
+                }
+                .set { sample_strand }
+        } else {
+            // no salmon, no gene annotation, no --salmon_libtype: strandedness
+            // can't be determined, so all-reads bigwigs only
+            salmon_counts = channel.empty()
+            sample_bams
+                .map { sample, _bam, _bai -> tuple(sample.name, 'unstranded') }
+                .set { sample_strand }
+        }
+
+        sample_bams
+            .mix( rep_bams )
+            .map { sample, bam, bai -> tuple(sample.name, sample, bam, bai) }
+            .combine( sample_strand, by: 0 )
+            .map { _name, sample, bam, bai, strand -> tuple(sample, bam, bai, strand) }
+            .set { bams_with_strand }
+
+        // Bigwigs: all reads, plus forward / reverse gene-strand tracks for stranded libraries
+        RNA_BIGWIG( bams_with_strand, blacklist_regions, effective_genome_size )
+
+        // featureCounts (genes): every run with a gene annotation (--gtf or the --assembly package)
+        if (has_annotation) {
+            FEATURECOUNTS( bams_with_strand, GENE_ANNOTATION.out.saf )
+            gene_counts = FEATURECOUNTS.out.counts
+        } else {
+            gene_counts = channel.empty()
+        }
+
+        // MultiQC reads each sample's reads directory, so it starts once all
+        // counting has finished and the featureCounts / salmon results are included
+        def counts_done = gene_counts.mix( salmon_counts ).collect().map { _all -> true }.ifEmpty(true)
+        sample_bams
+            .combine( counts_done )
+            .map { sample, bam, bai, _done -> tuple(sample, bam, bai) }
+            .set { multiqc_bams }
+        MULTIQC( multiqc_bams, multiqc_config )
 
     } else {
 
@@ -411,7 +628,7 @@ workflow {
             if (params.ecoli_index) {
                 BIGWIGS_ECOLI_SCALE_FACTOR_CONTROL( bams.control, blacklist_regions, effective_genome_size, ECOLI_SCALE_FACTOR_CONTROL.out.scale_factor, channel.value('na') )
             }
-            BIGWIG_BAMCOMPARE( bams.target, bams.control, blacklist_regions, effective_genome_size, channel.value( file("${params.genome_index}.fa", checkIfExists: true) ) )
+            BIGWIG_BAMCOMPARE( bams.target, bams.control, blacklist_regions, effective_genome_size )
         }
 
         // Bigwigs: spike-in normalized

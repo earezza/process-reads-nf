@@ -1,0 +1,472 @@
+Bootstrap: docker
+From: rocker/r-ver:4.6.0
+
+# Build:   apptainer build biolab.sif biolab.def
+# Check:   apptainer test biolab.sif      (also runs automatically at the end of the build)
+# The definition file is stored inside the image: apptainer inspect --deffile biolab.sif
+
+%environment
+    export LANG=C.UTF-8
+    export LC_ALL=C.UTF-8
+    export PATH=/usr/local/bin:/opt/venv/bin:/meme/bin:/meme/libexec/meme-5.5.9:/usr/local/lib/rmats:$PATH:/opt/homer/bin
+    export VIRTUAL_ENV=/opt/venv
+    # Keep the host's Python and R set-up out of the container. Apptainer passes the host
+    # environment in and binds $HOME, so a host PYTHONPATH, a personal R library
+    # (~/R/x86_64-pc-linux-gnu-library/4.6) or ~/.Renviron / ~/.Rprofile would load other
+    # versions of packages ahead of the image's own. To use them anyway, pass e.g.
+    # --env R_PROFILE_USER=$HOME/.Rprofile
+    unset PYTHONPATH PYTHONHOME PYTHONUSERBASE R_LIBS R_LIBS_SITE
+    export PYTHONNOUSERSITE=1
+    export R_LIBS_USER="$HOME/R/biolab-4.6"     # only used if it exists (install.packages offers to create it)
+    export R_ENVIRON_USER=/dev/null
+    export R_PROFILE_USER=/dev/null
+    # numba (loompy, scanpy, umap, scvelo, ...) caches compiled code; the image is read-only
+    export NUMBA_CACHE_DIR="${TMPDIR:-/tmp}/numba-cache-$(id -u)"
+    export MAKEFLAGS="-j2"
+    export CMAKE_BUILD_PARALLEL_LEVEL=2
+    export OPENBLAS_NUM_THREADS=1
+    export OMP_NUM_THREADS=1
+    export MKL_NUM_THREADS=1
+
+%post
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    export TZ=Etc/UTC        # the zone the container already runs in (set by the rocker base image)
+    export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+    JOBS=$(nproc); if [ "$JOBS" -gt 4 ]; then JOBS=4; fi    # parallel compile/install jobs
+    export MAKEFLAGS="-j${JOBS}" CMAKE_BUILD_PARALLEL_LEVEL=${JOBS}
+    BUILD=/build             # scratch space for downloads; deleted at the end
+    mkdir -p $BUILD
+    export NUMBA_CACHE_DIR=$BUILD/numba-cache PYTHONNOUSERSITE=1
+
+    # Packages that must load, used by the checks below and by %test
+    mkdir -p /opt/biolab
+    printf '%s\n' \
+        curl httr optparse tidyverse VennDiagram eulerr UpSetR ggupset ggimage gridExtra pheatmap stringr Seurat \
+        RColorBrewer textshaping ragg reticulate paletteer ggthemes doSNOW getopt lobstr rJava circlize ComplexHeatmap \
+        nichenetr DiffBind DESeq2 ChIPseeker ChIPpeakAnno ChIPQC chipseq clusterProfiler Rsamtools edgeR biomaRt \
+        profileplyr ensembldb ReactomePA csaw vulcan topGO Rgraphviz org.Hs.eg.db org.Mm.eg.db org.Rn.eg.db \
+        EnsDb.Hsapiens.v86 EnsDb.Mmusculus.v79 EnsDb.Rnorvegicus.v79 TxDb.Hsapiens.UCSC.hg19.knownGene \
+        TxDb.Hsapiens.UCSC.hg38.knownGene TxDb.Mmusculus.UCSC.mm9.knownGene TxDb.Mmusculus.UCSC.mm10.knownGene \
+        TxDb.Rnorvegicus.UCSC.rn6.refGene EnhancedVolcano Rsubread tximport DEXSeq Category GOstats sva SingleR \
+        celldex scater harmony BiocNeighbors GENIE3 RcisTarget AUCell zoo mixtools DT R2HTML Rtsne doMC PAIRADISE NMF \
+        > /opt/biolab/r-packages.txt
+    printf '%s\n' \
+        pandas numpy suds jupyterlab notebook nbconvert seaborn marimo yaml rpy2 sklearn scipy statsmodels bs4 \
+        deeptools kb_python pymemesuite MACS3 liftover scanpy louvain leidenalg umap phenograph palantir fa2 h5py \
+        igraph sicer loompy scvelo gseapy scanorama magic phate bbknn dca cellbrowser idr cutadapt multiqc HTSeq \
+        > /opt/biolab/python-modules.txt
+
+    ## ---- System packages ----------------------------------------------------------
+    # Runtime software stays in the image. Compilers, -dev (header) packages and the
+    # other build-only tools are removed again at the end (see "Clean up").
+    apt-get update
+    apt-get -y upgrade
+    apt-get install -y --no-install-recommends software-properties-common ca-certificates
+    add-apt-repository -y ppa:deadsnakes/ppa                 # Python 3.10
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        openjdk-17-jre python3.10 python3.10-venv libpython3.10 \
+        bedtools hisat2 bwa samtools ncbi-blast+ fastp \
+        ghostscript graphviz gsl-bin perl rsync lz4 liblz4-tool ant gcc unzip xz-utils libcurl4t64 \
+        build-essential gfortran cmake autoconf automake make pkg-config git curl wget \
+        openjdk-17-jdk-headless python3.10-dev \
+        libbz2-dev liblzma-dev libcurl4-openssl-dev libglpk-dev libxml2-dev libmagick++-dev \
+        libuv1-dev libssl-dev zlib1g-dev libreadline-dev libpng-dev libjpeg-dev libcairo2-dev \
+        libpcre2-dev libharfbuzz-dev libfribidi-dev libfreetype-dev libxslt1-dev libboost-all-dev \
+        libhdf5-dev libpq-dev libatlas-base-dev libgsl-dev libgraphviz-dev libxml-parser-perl libxml-simple-perl libjson-perl
+    export PKG_CONFIG_PATH=/usr/lib/x86_64-linux-gnu/pkgconfig
+
+    ## ---- R packages (rocker's R 4.6.0 in /usr/local/lib/R, the R on PATH) -------------
+    # rocker pins CRAN to a Posit Package Manager snapshot from the day R 4.6.0 came out,
+    # while Bioconductor packages come from the current release. Current Bioconductor
+    # packages need newer CRAN packages than that snapshot has (e.g. clusterProfiler,
+    # ChIPseeker and ReactomePA need a newer enrichit), so for the build CRAN comes from
+    # Posit's current binaries too, keeping both sides in step. These options apply to
+    # the build only.
+    printf '%s\n' \
+        "options(Ncpus = ${JOBS})" \
+        'options(repos = c(CRAN = "https://p3m.dev/cran/__linux__/noble/latest"))' \
+        'options(BioC_mirror = "https://p3m.dev/bioconductor/__linux__/noble/latest")' \
+        > $BUILD/Rprofile
+    export R_PROFILE_USER=$BUILD/Rprofile
+
+    Rscript -e "install.packages(c('curl','httr','optparse','tidyverse','VennDiagram','eulerr','UpSetR','ggupset','ggimage','gridExtra','pheatmap','stringr','Seurat','RColorBrewer','textshaping','ragg','pkgdown','reticulate','paletteer','devtools','remotes','ggthemes'), dependencies = TRUE)"
+    Rscript -e "install.packages(c('BiocManager','doSNOW','getopt','lobstr'))"    # lobstr replaces the archived pryr
+    Rscript -e "BiocManager::install(c('DiffBind','DESeq2','ChIPseeker','ChIPpeakAnno','ChIPQC','chipseq','clusterProfiler','Rsamtools','edgeR','biomaRt','profileplyr','ensembldb','ReactomePA','csaw','vulcan','topGO','Rgraphviz','org.Hs.eg.db','org.Mm.eg.db','org.Rn.eg.db','EnsDb.Hsapiens.v86','EnsDb.Mmusculus.v79','EnsDb.Rnorvegicus.v79','TxDb.Hsapiens.UCSC.hg19.knownGene','TxDb.Hsapiens.UCSC.hg38.knownGene','TxDb.Mmusculus.UCSC.mm9.knownGene','TxDb.Mmusculus.UCSC.mm10.knownGene','TxDb.Rnorvegicus.UCSC.rn6.refGene','EnhancedVolcano','Rsubread','tximport','DEXSeq','Category','GOstats','sva','SingleR','celldex','scater','harmony','BiocNeighbors','GENIE3','RcisTarget','AUCell','zoo','mixtools','DT','R2HTML','Rtsne','doMC','PAIRADISE','NMF'), ask = FALSE, update = TRUE, force = TRUE)"
+    Rscript -e "remotes::install_github(c('jokergoo/circlize','jokergoo/ComplexHeatmap','saeyslab/nichenetr'))"
+
+    # rJava, compiled against the image's Java 17 (replaces Ubuntu's r-cran-rjava, which
+    # belonged to a second, apt-installed copy of R that the R on PATH never used)
+    R CMD javareconf > /dev/null
+    Rscript -e "install.packages('rJava', repos = 'https://cloud.r-project.org', type = 'source')"
+    Rscript -e "remove.packages(c('devtools','remotes','pkgdown'), lib = .libPaths()[1])"
+
+    # Stop here, rather than hours later in %test, if any R package does not load
+    r_fail=""
+    for p in $(cat /opt/biolab/r-packages.txt); do
+        out=$(Rscript -e "suppressMessages(library('$p', character.only = TRUE))" 2>&1) || {
+            echo "R package $p does not load: $(echo "$out" | grep -v '^Execution halted' | tail -n 3 | tr -s ' \n' ' ')"
+            r_fail="$r_fail $p"
+        }
+    done
+    if [ -n "$r_fail" ]; then echo "ERROR: R packages that do not load:$r_fail"; exit 1; fi
+
+    ## ---- Python 3.10 virtual environment (/opt/venv) ---------------------------------
+    # Constraints for every install into /opt/venv:
+    #  - numpy < 2: several packages here pull in releases compiled against NumPy 1.x
+    #    (e.g. scprep, used by magic-impute and phate, caps pandas below 2.1), which fail
+    #    to import under NumPy 2 ("numpy.dtype size changed ... Expected 96, got 88").
+    #    Packages compiled against NumPy 2 also run on NumPy 1.x, so 1.x suits both.
+    #  - setuptools < 81: newer setuptools no longer ships pkg_resources, which louvain
+    #    (and other older packages) import.
+    printf '%s\n' 'numpy<2' 'setuptools<81' > $BUILD/py-constraints.txt
+    python3.10 -m venv /opt/venv
+    . /opt/venv/bin/activate
+    pip install --no-cache-dir --upgrade -c $BUILD/py-constraints.txt pip setuptools wheel build
+    pip install --no-cache-dir --default-timeout=1000 -c $BUILD/py-constraints.txt \
+        pandas numpy suds jupyterlab notebook nbconvert seaborn marimo PyYAML rpy2 scikit-learn scipy statsmodels beautifulsoup4 \
+        deeptools kb_python pymemesuite macs3 liftover scanpy louvain leidenalg umap-learn PhenoGraph palantir fa2 h5py igraph beta-binding-analysis SICER2 \
+        loompy scvelo gseapy scanorama magic-impute phate bbknn dca cellbrowser \
+        cutadapt multiqc HTSeq
+    #scvi-tools pyscenic harmony-pytorch
+
+    # IDR 2.0.3, patched for current NumPy/Cython (its dependencies are already installed,
+    # so this doesn't change any package versions)
+    cd $BUILD
+    wget -q -O idr-2.0.3.zip https://github.com/nboley/idr/archive/refs/tags/2.0.3.zip
+    unzip -q idr-2.0.3.zip
+    cd idr-2.0.3
+    sed -i 's/np\.int_t/np.intp_t/g' idr/inv_cdf.pyx
+    sed -i '1i# cython: language_level=3' idr/inv_cdf.pyx
+    sed -i 's/numpy\.int/int/g; s/np\.int/int/g' idr/idr.py
+    python3 setup.py install
+
+    # Stop here if any Python module does not import
+    py_fail=""
+    for m in $(cat /opt/biolab/python-modules.txt); do
+        out=$(/opt/venv/bin/python -c "import $m" 2>&1) || {
+            echo "Python module $m does not import: $(echo "$out" | tail -n 1)"
+            py_fail="$py_fail $m"
+        }
+    done
+    if [ -n "$py_fail" ]; then echo "ERROR: Python modules that do not import:$py_fail"; exit 1; fi
+
+    # SUPPA2 (alternative splicing events / PSI from transcript quantification) in its
+    # own environment: its code predates pandas / NumPy 2, so those stay below 2.0
+    # there without affecting /opt/venv. Run as `suppa.py <command> ...`.
+    # SUPPA imports multipletests from statsmodels.sandbox, which statsmodels has
+    # removed; it lives in statsmodels.stats.multitest (since statsmodels 0.8).
+    git clone --depth 1 https://github.com/comprna/SUPPA /opt/SUPPA
+    grep -rl 'statsmodels.sandbox.stats.multicomp import multipletests' /opt/SUPPA \
+        | xargs -r sed -i 's/statsmodels\.sandbox\.stats\.multicomp import multipletests/statsmodels.stats.multitest import multipletests/'
+    python3.10 -m venv /opt/suppa
+    /opt/suppa/bin/pip install --no-cache-dir --upgrade pip setuptools wheel
+    /opt/suppa/bin/pip install --no-cache-dir "numpy<2" "pandas<2" scipy statsmodels scikit-learn
+    printf '#!/bin/sh\nexec /opt/suppa/bin/python /opt/SUPPA/suppa.py "$@"\n' > /usr/local/bin/suppa.py
+
+    # MAJIQ / VOILA (local splicing variations) in its own environment. MAJIQ compiles
+    # against HTSlib; Ubuntu's libhts-dev needs the GnuTLS libcurl headers, which can't
+    # be installed next to libcurl4-openssl-dev (above), so HTSlib is built from source
+    # into /opt/htslib (OpenSSL libcurl) and MAJIQ is linked to it with an rpath; the
+    # majiq / voila wrappers also put it on the library path. Academic license: MAJIQ
+    # needs a license file at run time - register at biociphers.org and set
+    # MAJIQ_LICENSE_FILE to it (bind it into the container). A failed install only warns.
+    cd $BUILD
+    wget -q https://github.com/samtools/htslib/releases/download/1.21/htslib-1.21.tar.bz2
+    tar xjf htslib-1.21.tar.bz2
+    ( cd htslib-1.21 && ./configure --prefix=/opt/htslib && make && make install ) \
+        || echo "WARNING: HTSlib for MAJIQ did not build"
+    python3.10 -m venv /opt/majiq
+    /opt/majiq/bin/pip install --no-cache-dir --upgrade pip setuptools wheel
+    HTSLIB_INCLUDE_DIR=/opt/htslib/include HTSLIB_LIBRARY_DIR=/opt/htslib/lib LDFLAGS="-Wl,-rpath,/opt/htslib/lib" \
+        /opt/majiq/bin/pip install --no-cache-dir git+https://bitbucket.org/biociphers/majiq_academic.git \
+        || echo "WARNING: MAJIQ did not install"
+    for b in /opt/majiq/bin/majiq* /opt/majiq/bin/voila*; do
+        if [ -e "$b" ]; then
+            printf '#!/bin/sh\nLD_LIBRARY_PATH=/opt/htslib/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} exec %s "$@"\n' "$b" > /usr/local/bin/$(basename "$b")
+            chmod +x /usr/local/bin/$(basename "$b")
+        fi
+    done
+
+    ## ---- Command-line tools -------------------------------------------------------------
+    cd $BUILD
+
+    # bowtie2: launchers and release binaries (incl. the -v256 AVX2 builds); the -debug
+    # builds (~225 MB, only used by `bowtie2 --debug`) are left out
+    wget -q https://github.com/BenLangmead/bowtie2/releases/download/v2.5.5/bowtie2-2.5.5-linux-x86_64.zip
+    unzip -q bowtie2-2.5.5-linux-x86_64.zip
+    find bowtie2-2.5.5-linux-x86_64 -maxdepth 1 -type f -name 'bowtie2*' ! -name '*-debug*' -exec cp {} /usr/local/bin/ \;
+
+    wget -q https://www.bioinformatics.babraham.ac.uk/projects/fastqc/fastqc_v0.12.1.zip
+    unzip -q fastqc_v0.12.1.zip -d /opt
+    ln -s /opt/FastQC/fastqc /usr/local/bin/fastqc
+
+    wget -q -O meme-5.5.9.tar.gz https://meme-suite.org/meme/meme-software/5.5.9/meme-5.5.9.tar.gz
+    tar xzf meme-5.5.9.tar.gz
+    cd meme-5.5.9
+    ./configure --prefix=/meme --enable-build-libxml2 --enable-build-libxslt
+    make
+    make install
+    cd $BUILD
+
+    # Trimmomatic: jar in /usr/local/share as before; adapter FASTAs kept at /adapters
+    wget -q https://github.com/usadellab/Trimmomatic/releases/download/v0.40/Trimmomatic-0.40.zip
+    unzip -q Trimmomatic-0.40.zip -d trimmomatic
+    mv trimmomatic/trimmomatic-0.40.jar /usr/local/share/trimmomatic-0.40.jar
+    mv trimmomatic/adapters /usr/local/share/trimmomatic-adapters
+    ln -s /usr/local/share/trimmomatic-adapters /adapters
+    printf '#!/bin/bash\nexec java -jar /usr/local/share/trimmomatic-0.40.jar "$@"\n' > /usr/local/bin/trimmomatic
+
+    wget -q -O FastQ-Screen-0.16.0.tar.gz https://github.com/StevenWingett/FastQ-Screen/archive/refs/tags/v0.16.0.tar.gz
+    tar xzf FastQ-Screen-0.16.0.tar.gz -C /opt
+    ln -s /opt/FastQ-Screen-0.16.0/fastq_screen /usr/local/bin/fastq_screen
+
+    wget -q -O /usr/local/share/picard.jar https://github.com/broadinstitute/picard/releases/download/3.4.0/picard.jar
+    printf '#!/bin/bash\nexec java -jar /usr/local/share/picard.jar "$@"\n' > /usr/local/bin/picard
+
+    wget -q https://sourceforge.net/projects/subread/files/subread-2.1.1/subread-2.1.1-Linux-x86_64.tar.gz
+    tar xzf subread-2.1.1-Linux-x86_64.tar.gz
+    cp -r subread-2.1.1-Linux-x86_64/bin/* subread-2.1.1-Linux-x86_64/bin/utilities/* /usr/local/bin/
+
+    wget -q https://github.com/COMBINE-lab/salmon/releases/download/v1.11.4/salmon-linux-x86_64.tar.gz
+    tar xzf salmon-linux-x86_64.tar.gz
+    cp salmon-linux-x86_64/bin/salmon /usr/local/bin/
+
+    wget -q -O STAR-2.7.11b.tar.gz https://github.com/alexdobin/STAR/archive/2.7.11b.tar.gz
+    tar xzf STAR-2.7.11b.tar.gz
+    cp STAR-2.7.11b/bin/Linux_x86_64/STAR /usr/local/bin/
+
+    # StringTie 3.0.3 (the current StringTie; StringTie2 was the 2.x series - same
+    # command line, plus nascent-RNA modes) with its count-matrix script prepDE.py3
+    git clone --recursive --shallow-submodules --depth 1 --branch v3.0.3 https://github.com/gpertea/stringtie stringtie
+    make -C stringtie release
+    cp stringtie/stringtie /usr/local/bin/
+    if [ -f stringtie/prepDE.py3 ]; then cp stringtie/prepDE.py3 /usr/local/bin/ && chmod +x /usr/local/bin/prepDE.py3; fi
+
+    # gffread / gffcompare (GTF/GFF conversion, transcript sequences, comparing assemblies)
+    wget -q https://ccb.jhu.edu/software/stringtie/dl/gffread-0.12.9.Linux_x86_64.tar.gz
+    tar xzf gffread-0.12.9.Linux_x86_64.tar.gz
+    cp gffread-0.12.9.Linux_x86_64/gffread /usr/local/bin/
+    wget -q https://ccb.jhu.edu/software/stringtie/dl/gffcompare-0.12.10.Linux_x86_64.tar.gz
+    tar xzf gffcompare-0.12.10.Linux_x86_64.tar.gz
+    cp gffcompare-0.12.10.Linux_x86_64/gffcompare gffcompare-0.12.10.Linux_x86_64/trmap /usr/local/bin/
+
+    # regtools (junction extraction from BAMs)
+    git clone --depth 1 https://github.com/griffithlab/regtools regtools
+    cmake -S regtools -B regtools/build
+    make -C regtools/build
+    cp regtools/build/regtools /usr/local/bin/
+
+    # RSEM 1.3.3, from source: Ubuntu's rsem package would install a second R. Its
+    # bundled samtools/htslib 1.3 predate GCC 10, hence -fcommon; built serially
+    # (its Makefile isn't parallel-safe). A failed build only warns.
+    wget -q -O RSEM-1.3.3.tar.gz https://github.com/deweylab/RSEM/archive/refs/tags/v1.3.3.tar.gz
+    tar xzf RSEM-1.3.3.tar.gz
+    ( cd RSEM-1.3.3 && CFLAGS="-O2 -fcommon" MAKEFLAGS= make && MAKEFLAGS= make install prefix=/usr/local ) \
+        || echo "WARNING: RSEM did not build"
+
+    # DEXSeq's exon-counting scripts (in the R package), run with HTSeq from /opt/venv
+    DEXSEQ_SCRIPTS=$(Rscript -e "cat(system.file('python_scripts', package = 'DEXSeq'))")
+    for s in dexseq_prepare_annotation.py dexseq_count.py; do
+        printf '#!/bin/sh\nexec /opt/venv/bin/python %s/%s "$@"\n' "$DEXSEQ_SCRIPTS" "$s" > /usr/local/bin/$s
+        chmod +x /usr/local/bin/$s
+    done
+
+    # UCSC Kent utilities
+    rsync -az rsync://hgdownload.soe.ucsc.edu/genome/admin/exe/linux.x86_64/ /usr/local/bin/
+
+    git clone --depth 1 https://github.com/Xinglab/rmats-turbo.git rmats-turbo
+    cd rmats-turbo
+    ./build_rmats
+    mkdir -p /usr/local/lib/rmats
+    cp -a ./* /usr/local/lib/rmats/
+    printf '#!/bin/sh\nexec python /usr/local/lib/rmats/rmats.py "$@"\n' > /usr/local/bin/rmats
+    cd $BUILD
+
+    git clone --depth 1 https://github.com/jsh58/Genrich.git Genrich
+    make -C Genrich
+    cp Genrich/Genrich /usr/local/bin/
+
+    wget -q -O /usr/local/bin/gopeaks https://github.com/maxsonBraunLab/gopeaks/releases/download/v1.0.0/gopeaks-linux-amd64
+
+    # SEACR: the launcher finds SEACR_1.3.R next to itself, so both go in /usr/local/bin
+    git clone --depth 1 https://github.com/FredHutch/SEACR.git SEACR
+    cp SEACR/SEACR_1.3.sh /usr/local/bin/SEACR
+    cp SEACR/SEACR_1.3.R /usr/local/bin/SEACR_1.3.R
+
+    git clone --depth 1 https://github.com/lh3/seqtk.git seqtk
+    make -C seqtk
+    cp seqtk/seqtk /usr/local/bin/
+
+    # HOMER (base install) in /opt/homer, added to the end of PATH
+    mkdir -p /opt/homer
+    cd /opt/homer
+    wget -q http://homer.ucsd.edu/homer/configureHomer.pl
+    perl configureHomer.pl -install
+    rm -f configureHomer.pl
+
+    chmod +x /usr/local/bin/SEACR /usr/local/bin/trimmomatic /usr/local/bin/picard /usr/local/bin/rmats /usr/local/bin/gopeaks /usr/local/bin/suppa.py
+
+    # Dependency report for the Python environments, logged in the build output only:
+    # pip check lists installed packages whose requirements aren't met
+    echo "== pip check: /opt/venv";  /opt/venv/bin/pip check  || true
+    echo "== pip check: /opt/suppa"; /opt/suppa/bin/pip check || true
+
+    ## ---- Clean up: remove build-only packages, keep every runtime library ---------------
+    cd /
+    # Print "<file> <ldd line>" for every program/library under the given folders.
+    scan_libs() {
+        find "$@" -type f \( -name '*.so' -o -name '*.so.*' -o -perm -u+x \) 2>/dev/null |
+        while IFS= read -r f; do ldd "$f" 2>/dev/null | sed "s|^|$f |"; done
+    }
+    scan_libs /usr/local /opt /meme > $BUILD/ldd_before.txt
+    awk '/not found/ {print $1, $2}' $BUILD/ldd_before.txt | sort -u > $BUILD/missing_before.txt
+
+    # 1. Keep the apt package behind every shared library that installed software links to.
+    awk '$3 == "=>" && $4 ~ /^\// {print $4}' $BUILD/ldd_before.txt | sort -u | xargs -r realpath -e 2>/dev/null | sort -u |
+        while IFS= read -r lib; do dpkg -S "$lib" 2>/dev/null || dpkg -S "${lib#/usr}" 2>/dev/null || true; done |
+        cut -d: -f1 | sort -u > $BUILD/linked_pkgs.txt
+    # 2. Keep every runtime library the -dev packages brought in (only headers, static
+    #    libraries and build tools go), so libraries loaded at run time stay too.
+    dpkg-query -W -f='${Package}\n' | grep -E -- '-dev$' | sort -u > $BUILD/dev_pkgs.txt
+    apt-cache depends --recurse --installed --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances \
+        $(cat $BUILD/dev_pkgs.txt) 2>/dev/null | grep -E '^lib' | grep -vE -- '-dev$' | sort -u > $BUILD/dev_runtime_pkgs.txt
+    # 3. Software that must stay installed.
+    KEEP="openjdk-17-jre python3.10 python3.10-venv libpython3.10 bedtools hisat2 bwa samtools ncbi-blast+ fastp \
+          ghostscript graphviz gsl-bin perl rsync lz4 liblz4-tool ant gcc unzip xz-utils libcurl4t64 ca-certificates"
+    cat $BUILD/linked_pkgs.txt $BUILD/dev_runtime_pkgs.txt | xargs -r apt-mark manual > /dev/null
+    apt-mark manual $KEEP > /dev/null
+    # Nothing these depend on may be removed.
+    apt-cache depends --recurse --installed --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances \
+        $KEEP $(cat $BUILD/linked_pkgs.txt $BUILD/dev_runtime_pkgs.txt) 2>/dev/null | grep -E '^[a-z0-9]' | sort -u > $BUILD/protected.txt
+    { cat $BUILD/dev_pkgs.txt
+      printf '%s\n' build-essential g++ gfortran cmake autoconf automake make pkg-config git curl wget \
+          software-properties-common openjdk-17-jdk-headless
+    } | sort -u | grep -vxF -f $BUILD/protected.txt > $BUILD/purge.txt
+    apt-get purge -y $(cat $BUILD/purge.txt)
+    apt-get autoremove -y --purge
+
+    # Stop the build if the clean-up removed anything still needed.
+    for p in $KEEP; do
+        dpkg -s "$p" > /dev/null 2>&1 || { echo "ERROR: clean-up removed $p"; exit 1; }
+    done
+    scan_libs /usr/local /opt /meme | awk '/not found/ {print $1, $2}' | sort -u > $BUILD/missing_after.txt
+    if [ -n "$(comm -13 $BUILD/missing_before.txt $BUILD/missing_after.txt)" ]; then
+        echo "ERROR: clean-up removed shared libraries that installed software needs:"
+        comm -13 $BUILD/missing_before.txt $BUILD/missing_after.txt
+        exit 1
+    fi
+
+    apt-get clean
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /root/.cache/* $BUILD
+    find /var/tmp -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+    find /usr/local/lib/R -name '00LOCK*' -type d -prune -exec rm -rf -- {} + 2>/dev/null || true
+    find /usr/local/lib/R -type d \( -name 'doc' -o -name 'help' -o -name 'html' -o -name 'demo' -o -name 'examples' -o -name 'tests' -o -name 'vignettes' \) -prune -exec rm -rf -- {} + 2>/dev/null || true
+    find /usr/local -name '__pycache__' -type d -prune -exec rm -rf -- {} + 2>/dev/null || true
+    find /usr/local -name '*.pyc' -delete 2>/dev/null || true
+
+%test
+    # Fails the test if any command-line tool cannot run, or any R package / Python
+    # module listed in /opt/biolab cannot be loaded.
+    fail=0
+    check() {
+        rc=0; out=$("$@" 2>&1) || rc=$?
+        if [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ] || echo "$out" | grep -q 'error while loading shared libraries'; then
+            echo "FAIL  $*: $(echo "$out" | tail -n 1)"; fail=1
+        else
+            echo "ok    $1"
+        fi
+    }
+    for t in bwa seqtk SEACR homer2 findMotifsGenome.pl bigWigToWig wigToBigWig faSize bedGraphToBigWig; do check $t; done
+    check bedtools --version;   check bowtie2 --version;   check bowtie2-build --version
+    check cutadapt --version;   check fastp --version;     check fastq_screen --version
+    check fastqc --version;     check Genrich --version;   check gopeaks --version
+    check hisat2 --version;     check meme -version;       check multiqc --version
+    check blastn -version;      check picard SortSam --version; check salmon --version
+    check samtools --version;   check STAR --version;      check featureCounts -v
+    check trimmomatic -version; check rmats --version;     check bamCoverage --version
+    check macs3 --version;      check idr --version;       check sicer --version
+    check kb --version;         check jupyter --version;   check java -version
+    check Rscript --version;    check python --version;    check gs --version
+    check dot -V;               check gcc --version;       check perl -v
+    check lz4 --version;        check rsync --version;     check ant -version
+    check stringtie --version;  check gffread --version;   check gffcompare --version
+    check regtools
+    # Python tools: also fail on a Python error (e.g. a missing or incompatible import)
+    check_py() {
+        rc=0; out=$("$@" 2>&1) || rc=$?
+        if [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ] || echo "$out" | grep -q 'Traceback (most recent call last)'; then
+            echo "FAIL  $*: $(echo "$out" | tail -n 1)"; fail=1
+        else
+            echo "ok    $1"
+        fi
+    }
+    check_py suppa.py --help;   check_py dexseq_count.py --help
+    check_py macs3 --help;      check_py rmats --help
+    # Built best-effort (see %post) or known to need extra set-up: reported, but don't fail the test
+    optional() {
+        rc=0; out=$("$@" 2>&1) || rc=$?
+        if [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ] || echo "$out" | grep -qE 'error while loading shared libraries|Traceback \(most recent call last\)'; then
+            echo "WARN  $* not available: $(echo "$out" | tail -n 1)"
+        else
+            echo "ok    $1"
+        fi
+    }
+    optional rsem-calculate-expression --version
+    optional majiq --help;      optional voila --help
+    optional dca --help
+    [ -f /usr/local/bin/SEACR_1.3.R ] || { echo "FAIL  SEACR_1.3.R missing"; fail=1; }
+    [ -f /adapters/TruSeq3-PE.fa ]    || { echo "FAIL  Trimmomatic adapters missing"; fail=1; }
+
+    for p in $(cat /opt/biolab/r-packages.txt); do
+        out=$(Rscript -e "suppressMessages(library('$p', character.only = TRUE))" 2>&1) || {
+            echo "FAIL  R package $p does not load: $(echo "$out" | grep -v '^Execution halted' | tail -n 3 | tr -s ' \n' ' ')"; fail=1; }
+    done
+    for m in $(cat /opt/biolab/python-modules.txt); do
+        out=$(python -c "import $m" 2>&1) || { echo "FAIL  Python module $m does not import: $(echo "$out" | tail -n 1)"; fail=1; }
+    done
+    [ "$fail" -eq 0 ] && echo "All checks passed"
+    exit $fail
+
+%runscript
+    exec "$@"
+
+%labels
+    Author Eric Arezza
+    Version v1.4.0
+
+%help
+    This container is a dry lab with many common bioinformatics tools, Python packages, R packages, and more installed.
+
+    Programs include, but not limited to:
+        bedtools bowtie2 bwa cutadapt fastp fastq_screen fastqc genrich gopeaks hisat2 homer kentutils meme-suite
+        multiqc ncbi-blast+ picard salmon samtools seacr seqtk star subread trimmomatic rmats
+        deeptools idr jupyter macs3 scanpy sicer2 htseq
+        stringtie (3.x) gffread gffcompare rsem regtools suppa (SUPPA2) majiq voila
+        chipseeker chippeakanno clusterprofiler csaw deseq2 dexseq diffbind edger seurat tximport
+
+    Trimmomatic adapter FASTAs: /adapters (e.g. ILLUMINACLIP:/adapters/TruSeq3-PE.fa:2:30:10)
+    HOMER is installed in /opt/homer.
+    Splicing tools: suppa.py (SUPPA2, own Python env /opt/suppa); majiq / voila (own env
+    /opt/majiq; needs a license file: export MAJIQ_LICENSE_FILE=/path/to/license and bind it);
+    regtools for junction extraction; DEXSeq counting scripts dexseq_prepare_annotation.py /
+    dexseq_count.py.
+
+    The main Python environment (/opt/venv, Python 3.10) uses NumPy 1.x.
+    The container ignores a host PYTHONPATH, Python user site-packages, your personal R
+    library and ~/.Renviron / ~/.Rprofile, so the image's own package versions are always
+    the ones loaded. R packages you install yourself go to ~/R/biolab-4.6.
+    Package lists that the test checks: /opt/biolab/r-packages.txt, /opt/biolab/python-modules.txt
+
+    Search documentation for desired program's command-line execution and API references.
+
+    For Python packages list:
+        apptainer exec biolab.sif pip list
+    For R packages list:
+        apptainer exec biolab.sif Rscript -e 'print(installed.packages()[, c("Package", "Version")])'
+    To check that all programs run:
+        apptainer test biolab.sif
+
+    To execute programs:
+        apptainer exec biolab.sif <program command>
