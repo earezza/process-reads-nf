@@ -621,6 +621,12 @@ process INFER_STRANDEDNESS {
 // chromosome is in the genome with the same length; the annotation's
 // transcripts are on this genome; every transcript in the STAR index
 // (transcriptInfo.tab) has a sequence. Not published; the intermediate genome FASTA is deleted at the end.
+//
+// BAM input (STAR's *Aligned.toTranscriptome.out.bam given next to the genome
+// BAM): the STAR genome directory is optional - without one (the NO_STAR_INDEX placeholder)
+// the transcripts come from --gtf and the genome from --genome_fasta, and the
+// checks against the STAR index are skipped (salmon itself stops if the BAMs'
+// transcripts aren't in the FASTA).
 process TRANSCRIPT_FASTA {
     label 'transcript_fasta'
     // "shared": used by every sample, so it is listed in each sample's commands log
@@ -632,6 +638,7 @@ process TRANSCRIPT_FASTA {
         // staged under its own name (no stageAs folder), so .name below is the
         // bare file name and the NO_GENOME_FASTA placeholder is recognised
         path(genome_fasta)
+        // STAR genome directory, or the NO_STAR_INDEX placeholder (BAM input)
         path(genome_dir, stageAs: 'star_genome')
 
     output:
@@ -683,7 +690,7 @@ process TRANSCRIPT_FASTA {
         star_dir = sys.argv[1]
         def fail(msg):
             sys.exit("ERROR: cannot read the transcripts of the STAR index " + star_dir + " (" + msg + "). Give the GTF the index was generated with as --gtf.")
-        names = [l.split('\t')[0] for l in open(star_dir + '/chrNameLength.txt') if l.strip()]
+        names = [l.split('\\t')[0] for l in open(star_dir + '/chrNameLength.txt') if l.strip()]
         starts = [int(l) for l in open(star_dir + '/chrStart.txt') if l.strip()]
         if len(starts) != len(names) + 1:
             fail('chrStart.txt does not match chrNameLength.txt')
@@ -711,19 +718,25 @@ process TRANSCRIPT_FASTA {
                 for s, e, cum in exons[ex_i:ex_i + ex_n]:
                     if cum != length or e < s or tr_s + e > tr_e:
                         fail('unexpected exon coordinates for transcript ' + tid)
-                    sys.stdout.write(tid + '\t' + names[c] + '\t' + str(tr_s + s - starts[c]) + '\t' + str(tr_s + e + 1 - starts[c]) + '\t' + strand + '\n')
+                    sys.stdout.write(tid + '\\t' + names[c] + '\\t' + str(tr_s + s - starts[c]) + '\\t' + str(tr_s + e + 1 - starts[c]) + '\\t' + strand + '\\n')
                     length += e - s + 1
         if n_tr != n_listed:
             fail('transcriptInfo.tab holds ' + str(n_tr) + ' transcripts, its first line says ' + str(n_listed))
         PYEOF
+        if [ ! -f star_genome/chrNameLength.txt ] && { [ "${has_gtf}" != true ] || [ "${fasta_name}" = NO_GENOME_FASTA ]; }; then
+            echo "ERROR: no STAR genome directory (--genome_index): transcript sequences need --gtf and --genome_fasta" >&2
+            exit 1
+        fi
         ${prep_fasta}
         samtools faidx work_genome.fa
 
         # Same assembly as the STAR index: names and lengths of its chromosomes
-        awk -F '\\t' 'NR == FNR { len[\$1] = \$2; next }
-            !(\$1 in len) || len[\$1] != \$2 { bad++; if (bad <= 3) ex = ex " " \$1 }
-            END { if (bad) { print "ERROR: " bad " chromosome(s) of the STAR index are missing from the genome FASTA or differ in length (e.g." ex "). Use the genome FASTA the index was generated from." > "/dev/stderr"; exit 1 } }' \\
-            work_genome.fa.fai star_genome/chrNameLength.txt
+        if [ -f star_genome/chrNameLength.txt ]; then
+            awk -F '\\t' 'NR == FNR { len[\$1] = \$2; next }
+                !(\$1 in len) || len[\$1] != \$2 { bad++; if (bad <= 3) ex = ex " " \$1 }
+                END { if (bad) { print "ERROR: " bad " chromosome(s) of the STAR index are missing from the genome FASTA or differ in length (e.g." ex "). Use the genome FASTA the index was generated from." > "/dev/stderr"; exit 1 } }' \\
+                work_genome.fa.fai star_genome/chrNameLength.txt
+        fi
 
         # Exons per transcript (0-based starts), from the GTF or the STAR index,
         # sorted by transcript then position
@@ -763,11 +776,14 @@ process TRANSCRIPT_FASTA {
         fi
 
         # every transcript STAR can project alignments onto must have a sequence
-        awk 'NR > 1 { print \$1 }' star_genome/transcriptInfo.tab | sort -u > star_ids.txt
-        comm -23 star_ids.txt fasta_ids.txt > missing_ids.txt
-        if [ -s missing_ids.txt ]; then
-            echo "ERROR: \$(wc -l < missing_ids.txt) transcript(s) of the STAR index have no sequence from ${source} (e.g. \$(head -n 3 missing_ids.txt | tr '\\n' ' ')). Use the GTF the STAR index was generated with." >&2
-            exit 1
+        # (when there is an annotated STAR index to check against)
+        if [ -f star_genome/transcriptInfo.tab ]; then
+            awk 'NR > 1 { print \$1 }' star_genome/transcriptInfo.tab | sort -u > star_ids.txt
+            comm -23 star_ids.txt fasta_ids.txt > missing_ids.txt
+            if [ -s missing_ids.txt ]; then
+                echo "ERROR: \$(wc -l < missing_ids.txt) transcript(s) of the STAR index have no sequence from ${source} (e.g. \$(head -n 3 missing_ids.txt | tr '\\n' ' ')). Use the GTF the STAR index was generated with." >&2
+                exit 1
+            fi
         fi
         echo "Built \$n_fa transcript sequences from \$n_gtf transcripts in ${source}"
         # the genome FASTA (decoded, decompressed or linked) is no longer needed
@@ -1207,6 +1223,88 @@ process RNA_BIGWIG {
         """
 }
 
+// BAM input (alignment already done): each input BAM made ready to join the
+// pipeline where the aligners' BAMs would, and named as they would be - after
+// the sample directory (target / control), or with --merge after the library -
+// so every later step names its outputs as for fastq input.
+//  - genome BAM: used as it is (linked, not copied) when its header says it is
+//    coordinate-sorted (@HD SO:coordinate), otherwise coordinate-sorted here.
+//    Its reads must be paired or not as --reads_type says (checked on the first
+//    100,000 primary records), and it must hold reads.
+//  - transcriptome BAM (STAR's *Aligned.toTranscriptome.out.bam, for salmon):
+//    salmon needs each read's alignments together, so one that is
+//    coordinate-sorted is sorted by read name; any other is used as it is.
+// Output: <unit>.bam / <unit>.Aligned.toTranscriptome.out.bam, and
+// QC/input_bam_<unit>.log recording the source file and what was done.
+process PREPARE_INPUT_BAM {
+    label 'prepare_input_bam'
+    tag "${sample.name} | ${bam.name.tokenize('/').last()} (input BAM, ${kind})"
+    publishDir { "${readsDir(sample)}/QC/" }, mode: params.publish_mode, overwrite: false, pattern: "input_bam_*.log"
+
+    input:
+        // staged in input/ so the output can carry the same name as the source file
+        tuple path(sample), val(unit), val(kind), path(bam, stageAs: 'input/*')
+
+    output:
+        tuple path(sample), val(unit), val(kind), path("${out_bam}"), emit: bam
+        path "input_bam_${log_name}.log"
+
+    script:
+        def src_name      = bam.name.tokenize('/').last()
+        def transcriptome = (kind == 'transcriptome')
+        out_bam  = transcriptome ? "${unit}.Aligned.toTranscriptome.out.bam" : "${unit}.bam"
+        log_name = transcriptome ? "${unit}.toTranscriptome" : "${unit}"
+        // samtools sort memory per thread: ~70% of the task's memory overall
+        def sort_mem = Math.max(256, (task.memory.toMega() * 0.7 / task.cpus) as int)
+        def layout = transcriptome ? '' : (params.reads_type == 'paired') ? """
+        if [ "\$p" -eq 0 ]; then
+            echo "ERROR: ${src_name} in ${sample.name} holds single-end reads, but --reads_type is paired" >&2
+            exit 1
+        fi""" : """
+        if [ "\$p" -gt 0 ]; then
+            echo "ERROR: ${src_name} in ${sample.name} holds paired-end reads, but --reads_type is single (use --reads_type paired)" >&2
+            exit 1
+        fi"""
+        def sort_step = transcriptome ? """
+        if [ "\$order" = coordinate ]; then
+            samtools sort -n -@ ${task.cpus} -m ${sort_mem}M -T ${out_bam}.tmp -o ${out_bam} ${bam}
+            action="coordinate-sorted: sorted by read name for salmon"
+        else
+            ln -s "\$(readlink -f ${bam})" ${out_bam}
+            action="used as it is"
+        fi""" : """
+        if [ "\$order" = coordinate ]; then
+            ln -s "\$(readlink -f ${bam})" ${out_bam}
+            action="already coordinate-sorted: used as it is"
+        else
+            samtools sort -@ ${task.cpus} -m ${sort_mem}M -T ${out_bam}.tmp -o ${out_bam} ${bam}
+            action="coordinate-sorted here (header sort order: \$order)"
+        fi"""
+        """
+        #!/bin/bash
+        set -euo pipefail
+        if ! samtools quickcheck ${bam} 2> /dev/null; then
+            echo "ERROR: ${src_name} in ${sample.name} is not a valid BAM file (samtools quickcheck failed: truncated, or not BAM)" >&2
+            exit 1
+        fi
+        # sort order the header declares (@HD SO:)
+        order=\$(samtools view -H ${bam} | awk -F '\\t' '\$1 == "@HD" { for (i = 2; i <= NF; i++) if (\$i ~ /^SO:/) print substr(\$i, 4) }')
+        order=\${order:-unknown}
+        # the first 100,000 primary records: how many, and how many paired (flag 0x1)
+        counts=\$( { samtools view -F 0x900 ${bam} 2> /dev/null || true; } | head -n 100000 | awk -F '\\t' '{ n++; if (\$2 % 2 == 1) p++ } END { print n + 0, p + 0 }')
+        n=\${counts% *}
+        p=\${counts#* }
+        if [ "\$n" -eq 0 ]; then
+            echo "ERROR: ${src_name} in ${sample.name} holds no reads" >&2
+            exit 1
+        fi
+        ${layout}
+        ${sort_step}
+        printf 'source\\t%s\\nkind\\t%s\\nused_as\\t%s\\nheader_sort_order\\t%s\\nreads_checked\\t%s\\npaired_reads_checked\\t%s\\naction\\t%s\\n' \\
+            '${readsDir(sample)}/${src_name}' '${kind}' '${out_bam}' "\$order" "\$n" "\$p" "\$action" > input_bam_${log_name}.log
+        """
+}
+
 // Pre-filter QC on each sorted alignment: read counts and duplication rate before
 // MAPQ filtering. Runs alongside the filtering steps, not in front of them.
 process PREFILTER_QC {
@@ -1232,8 +1330,9 @@ process PREFILTER_QC {
         """
 }
 
-// MAPQ / pairing filter. The input is already coordinate-sorted and filtering
-// keeps that order, so no re-sort is needed; the result is indexed here.
+// MAPQ / pairing filter. The input is already coordinate-sorted (aligner output,
+// or an input BAM after PREPARE_INPUT_BAM) and filtering keeps that order, so no
+// re-sort is needed; the result is indexed here.
 process QFILTER_BAM {
     label 'qfilter_bam'
     tag "${sample.name} | ${bam.name}"
@@ -1335,6 +1434,10 @@ process GET_SCALE_FACTOR {
         count_norm=\$(samtools idxstats ${bam_norm} | awk '{s += \$3 + \$4} END {print s}')
         echo "${bam_target}: \$count_target" > scale_factor_${bam_target.simpleName}_${bam_norm.simpleName}.txt
         echo "${bam_norm}: \$count_norm" >> scale_factor_${bam_target.simpleName}_${bam_norm.simpleName}.txt
+        if [ "\${count_norm:-0}" -eq 0 ]; then
+            echo "ERROR: ${bam_norm} has no reads after filtering, so there is no scale factor for ${bam_target}" >&2
+            exit 1
+        fi
         awk -v t="\$count_target" -v s="\$count_norm" 'BEGIN { print t / s }' | tee -a scale_factor_${bam_target.simpleName}_${bam_norm.simpleName}.txt
         """
 }
